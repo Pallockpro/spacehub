@@ -1,418 +1,799 @@
 /**
- * Blooket Hub v3.0
- * Works on: Gold Quest, Racing, Battle Royale, Cafe, Factory,
- *           Tower of Doom, Blook Rush, Monster Brawl, Deceptiv-o, Classic
+ * Blooket Hub v4.0
+ *
+ * Architecture (learned from reverse-engineering the live app):
+ *
+ * NEW servers (Sep 2026+) run Colyseus:
+ *   gold.blooket.com   – Gold Quest
+ *   cyber.blooket.com  – Crypto / Cyber Attack
+ *   Other modes may follow.
+ *
+ * Solo: solo.blooket.com (Next.js server actions)
+ *
+ * Classic: play.blooket.com or blooket.com
+ *   (Firebase, React state) – fallback fiber walk still runs here.
+ *
+ * Key insight: Answers are graded SERVER-SIDE. The correct answer is NOT
+ * in the client's state before answering. It arrives in `answerResult`
+ * AFTER you submit. We intercept these messages, cache the answers, and
+ * replay them on the next occurrence of the same question.
  */
 (function () {
   'use strict';
 
-  /* ── toggle off if already open ─────────────────────────────────────── */
-  const existing = document.getElementById('bhub');
-  if (existing) { existing.remove(); return; }
+  /* ── Toggle off if already open ─────────────────────────────────── */
+  if (document.getElementById('bhub')) { document.getElementById('bhub').remove(); return; }
 
-  /* ════════════════════════════════════════════════════════════════════
-     REACT INTERNALS
-     Blooket is a React app. We get game state by walking the fiber tree
-     from the root DOM node. Class components expose .stateNode.state
-     and can be patched with .stateNode.setState(). Hook-based components
-     expose a linked list at fiber.memoizedState.
-  ═══════════════════════════════════════════════════════════════════════ */
+  /* ════════════════════════════════════════════════════════════════
+     HOST DETECTION
+  ═══════════════════════════════════════════════════════════════════ */
+  const H      = location.hostname;
+  const SOLO   = H.startsWith('solo.');
+  const GOLD   = H.startsWith('gold.');
+  const CYBER  = H.startsWith('cyber.');
+  const COLY   = GOLD || CYBER; // Colyseus-based hosts
 
-  function getFiberKey(el) {
-    return Object.keys(el).find(k =>
-      k.startsWith('__reactFiber') ||
-      k.startsWith('__reactInternalInstance')
-    );
+  /* ════════════════════════════════════════════════════════════════
+     ANSWER CACHE  (persisted in localStorage per question set key)
+  ═══════════════════════════════════════════════════════════════════ */
+  const SKEY = 'bhub4';
+  let cache = {};
+  try { cache = JSON.parse(localStorage.getItem(SKEY) || '{}'); } catch {}
+  function saveCache() { try { localStorage.setItem(SKEY, JSON.stringify(cache)); } catch {} }
+
+  const norm   = s => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const qKey   = (text, ans) => norm(text) + '#' + (ans || []).map(norm).sort().join('|');
+
+  function learnAnswer(text, answers, correct) {
+    if (!text || !correct?.length) return false;
+    const k = qKey(text, answers);
+    const isNew = !cache[k];
+    cache[k] = correct.map(String);
+    saveCache();
+    ui.setCached(Object.keys(cache).length);
+    return isNew;
   }
 
-  function getFiber(el) {
-    if (!el) return null;
-    const k = getFiberKey(el);
-    return k ? el[k] : null;
-  }
-
-  function getRootFiber() {
-    return getFiber(document.getElementById('root'));
-  }
-
-  /* Walk every fiber node breadth-first up to maxDepth */
-  function walkFiber(fiber, cb, maxDepth) {
-    maxDepth = maxDepth || 80;
-    const queue = [{ f: fiber, d: 0 }];
-    while (queue.length) {
-      const { f, d } = queue.shift();
-      if (!f || d > maxDepth) continue;
-      cb(f);
-      if (f.child)   queue.push({ f: f.child,   d: d + 1 });
-      if (f.sibling) queue.push({ f: f.sibling, d: d + 1 });
-    }
-  }
-
-  /* Return the first value that passes the test, found anywhere in the tree */
-  function findInFibers(test) {
-    let found = null;
-    walkFiber(getRootFiber(), function (fiber) {
-      if (found) return;
-      const result = test(fiber);
-      if (result !== null && result !== undefined && result !== false) found = result;
-    });
-    return found;
-  }
-
-  /* ════════════════════════════════════════════════════════════════════
-     QUESTION FINDER
-     Blooket stores the current question (with .correctAnswer index) in
-     the state of the top-level game class component, OR in a hook state.
-     We scan both paths.
-  ═══════════════════════════════════════════════════════════════════════ */
-
-  function extractQuestion(obj) {
-    if (!obj || typeof obj !== 'object') return null;
-    /* Direct question object: { correctAnswer: N, answers: [...] } */
-    if (typeof obj.correctAnswer !== 'undefined') return obj;
-    /* Nested under .question */
-    if (obj.question && typeof obj.question.correctAnswer !== 'undefined') return obj.question;
-    /* Array of questions with an index */
-    if (Array.isArray(obj.questions) && typeof obj.questionIndex === 'number') {
-      const q = obj.questions[obj.questionIndex];
-      if (q && typeof q.correctAnswer !== 'undefined') return q;
-    }
-    if (Array.isArray(obj.questions) && typeof obj.questionNum === 'number') {
-      const q = obj.questions[obj.questionNum];
-      if (q && typeof q.correctAnswer !== 'undefined') return q;
+  function lookupAnswer(text, answers) {
+    const hit = cache[qKey(text, answers)];
+    if (hit) return hit;
+    /* Fuzzy: same question text, slightly different answer order */
+    const pre = norm(text) + '#';
+    if (!pre || pre === '#') return null;
+    for (const [k, v] of Object.entries(cache)) {
+      if (k.startsWith(pre) && v.some(c => answers.map(norm).includes(norm(c)))) return v;
     }
     return null;
   }
 
-  function getCurrentQuestion() {
-    return findInFibers(function (fiber) {
-      /* Class components */
-      if (fiber.stateNode && fiber.stateNode.state) {
-        const q = extractQuestion(fiber.stateNode.state);
-        if (q) return q;
-      }
-      /* Hook-based (useState / useReducer linked list) */
-      let hook = fiber.memoizedState;
-      while (hook) {
-        const ms = hook.memoizedState;
-        if (ms && typeof ms === 'object' && !Array.isArray(ms)) {
-          const q = extractQuestion(ms);
-          if (q) return q;
-        }
-        hook = hook.next;
-      }
-      return null;
-    });
+  /* ════════════════════════════════════════════════════════════════
+     REACT FIBER WALK
+     Needed to find the Colyseus room (held in a React context) and
+     for the classic fallback.
+  ═══════════════════════════════════════════════════════════════════ */
+  function getRootFiber() {
+    const root = document.getElementById('root') || document.querySelector('body>div');
+    if (!root) return null;
+    /* Newer React uses __reactContainer, older ones __reactFiber / __reactInternalInstance */
+    const k = Object.keys(root).find(x =>
+      x.startsWith('__reactContainer') ||
+      x.startsWith('__reactFiber') ||
+      x.startsWith('__reactInternalInstance')
+    );
+    if (!k) return null;
+    const f = root[k];
+    return f?.stateNode?.current || f;
   }
 
-  /* ════════════════════════════════════════════════════════════════════
-     AUTO ANSWER
-     1. Get the correct answer index from the question object
-     2. Click the nth answer button on the page
-
-     Blooket renders answer buttons with CSS module class names like
-     "AnswerBtn_container__XXXXX" — we match the prefix.
-  ═══════════════════════════════════════════════════════════════════════ */
-
-  /* Collect answer button elements visible right now */
-  function getAnswerButtons() {
-    const selectors = [
-      '[class*="AnswerBtn"]',
-      '[class*="answerBtn"]',
-      '[class*="answer-btn"]',
-      '[class*="answerContainer"]',
-      '[class*="choiceContainer"]',
-      '[class*="option"]',
-    ];
-    for (const sel of selectors) {
-      const els = Array.from(document.querySelectorAll(sel));
-      /* Keep only leaf-ish nodes that are actually clickable */
-      const clickable = els.filter(function (el) {
-        return el.tagName === 'BUTTON' ||
-               el.getAttribute('role') === 'button' ||
-               typeof el.onclick === 'function' ||
-               el.style.cursor === 'pointer';
-      });
-      if (clickable.length >= 2) return clickable;
-      if (els.length >= 2) return els;
+  function walkFibers(cb) {
+    const root = getRootFiber();
+    if (!root) return;
+    const stack = [root];
+    for (let n = 0; stack.length && n < 60000; n++) {
+      const f = stack.pop();
+      if (!f) continue;
+      if (cb(f) === true) return;
+      if (f.sibling) stack.push(f.sibling);
+      if (f.child)   stack.push(f.child);
     }
-    return [];
   }
 
-  function tryAutoAnswer() {
-    const q = getCurrentQuestion();
-    if (!q) return false;
+  /* ════════════════════════════════════════════════════════════════
+     COLYSEUS ROOM HOOK
+     The room lives in a React context value: { room: ColyseusRoom }
+     We find it by looking for a context provider whose value.room has .send().
+  ═══════════════════════════════════════════════════════════════════ */
+  let hookedRoom = null, roomListeners = [];
+  let curQ = null, qSeq = 0, ansSeq = -1;
+  let prizeNow = null, chestsNow = null;
+  let hackData  = {}; /* target -> { sets: [[...]], known: idx|null, wrong: Set } */
 
-    const idx = Number(q.correctAnswer);
-    if (isNaN(idx)) return false;
+  function findRoom() {
+    let room = null;
+    walkFibers(f => {
+      const v = f.type?._context && f.memoizedProps?.value;
+      if (v?.room && typeof v.room.send === 'function') { room = v.room; return true; }
+    });
+    return room;
+  }
 
-    /* Try clicking by index */
-    const btns = getAnswerButtons();
-    if (btns[idx]) {
-      btns[idx].click();
+  function hookRoom() {
+    const room = findRoom();
+    if (!room) { ui.setStatus('⚠ Not in a game — join one first'); return false; }
+    if (hookedRoom === room) return true;
+
+    /* Clean up old listeners */
+    roomListeners.forEach(fn => { try { fn(); } catch {} });
+    roomListeners = [];
+
+    const on = (type, cb) => {
+      const off = room.onMessage(type, cb);
+      if (typeof off === 'function') roomListeners.push(off);
+    };
+
+    /* ── Core question flow ─────────────────────────────────────── */
+    on('showQuestion', m => {
+      if (!m?.text) return;
+      curQ = m; qSeq++; prizeNow = null; chestsNow = null;
+      ui.setStatus('❓ ' + m.text.slice(0, 55) + (m.text.length > 55 ? '…' : ''));
+      /* Kick auto-answer attempts at multiple delays (buttons may not be in DOM yet) */
+      if (state.autoMode) [0, 40, 100, 220, 450].forEach(ms => setTimeout(() => tryColyAnswer(), ms));
+    });
+
+    on('answerResult', m => {
+      ansSeq = qSeq;
+      const q   = curQ || getScreen();
+      const correct = m?.correctAnswers;
+      if (q?.text && Array.isArray(correct) && correct.length) {
+        const fresh = learnAnswer(q.text, q.answers || [], correct);
+        ui.setStatus('✓ Learned: ' + correct.slice(0, 2).join(', ') + (fresh ? '' : ' (already known)'));
+      }
+      if (state.autoContinue) setTimeout(clickContinue, 500 + Math.random() * 400);
+    });
+
+    /* ── Gold Quest prize messages ──────────────────────────────── */
+    on('prizeSelected', m => { if (m && (m.text || m.type)) prizeNow = m; });
+
+    on('*', (type, m) => {
+      if (!m || typeof m !== 'object') return;
+      /* Look for arrays of 2–4 prize objects (all chests at once) */
+      for (const v of [m, ...Object.values(m)]) {
+        if (!Array.isArray(v) || v.length < 2 || v.length > 4) continue;
+        if (v.every(x => x && typeof x === 'object' && ('text' in x || 'type' in x))) {
+          chestsNow = v; break;
+        }
+      }
+    });
+
+    /* ── Cyber / Crypto hack messages ───────────────────────────── */
+    on('hackPasswordOptions', m => {
+      if (!Array.isArray(m?.passwordIndexes) || !m.targetPlayerName) return;
+      const t = hackData[m.targetPlayerName] || (hackData[m.targetPlayerName] = { sets: [], known: null, wrong: new Set() });
+      t.sets.push(m.passwordIndexes);
+      ui.updateHackTab();
+    });
+
+    on('passwordGuessResult', m => {
+      /* Narrow down candidate list based on correct/incorrect */
+      if (typeof m?.correct !== 'boolean') return;
+      /* handled by game; we just refresh UI */
+      ui.updateHackTab();
+    });
+
+    /* ── Intercept outgoing sends to track answered state ───────── */
+    const origSend = room.send;
+    room.send = function (type, msg) {
+      if (type === 'playerAnswerQuestion') ansSeq = qSeq;
+      if (type === 'submitPasswordGuess' && msg?.passwordIndex != null) {
+        /* Will be resolved by passwordGuessResult */
+      }
+      return origSend.apply(this, arguments);
+    };
+    room.send.toString = () => origSend.toString();
+
+    hookedRoom = room;
+    ui.setStatus('🟢 Hooked ' + H);
+    return true;
+  }
+
+  /* ════════════════════════════════════════════════════════════════
+     SOLO FETCH HOOK
+     Solo mode (solo.blooket.com) grades answers server-side via
+     Next.js Server Actions. We intercept fetch, detect the action
+     call by its Next-Action header, and read correctAnswers from
+     the RSC response payload.
+  ═══════════════════════════════════════════════════════════════════ */
+  let soloHooked = false;
+  function hookSolo() {
+    if (soloHooked) return;
+    soloHooked = true;
+    const orig = window.fetch;
+    window.fetch = async function (input, init) {
+      let screenQ = null;
+      try {
+        const h = init?.headers;
+        const isAct = h && (
+          h['Next-Action'] || h['next-action'] ||
+          (typeof h.get === 'function' && (h.get('Next-Action') || h.get('next-action')))
+        );
+        const body = isAct && typeof init.body === 'string' ? JSON.parse(init.body) : null;
+        /* Body shape: [gameId, questionNum, answer, msTaken] */
+        if (Array.isArray(body) && body.length === 4 && typeof body[1] === 'number') {
+          screenQ = getScreen(); /* snapshot before React re-renders */
+        }
+      } catch {}
+      const res = await orig.apply(this, arguments);
+      if (screenQ?.text) {
+        res.clone().text().then(t => {
+          for (const line of t.split('\n')) {
+            const j = line.slice(line.indexOf(':') + 1);
+            if (!j.includes('correctAnswers')) continue;
+            try {
+              const correct = JSON.parse(j)?.data?.result?.correctAnswers;
+              if (Array.isArray(correct) && correct.length) {
+                learnAnswer(screenQ.text, screenQ.answers, correct);
+              }
+            } catch {}
+          }
+        }).catch(() => {});
+      }
+      return res;
+    };
+    ui.setStatus('🟢 Solo hook active');
+  }
+
+  /* ════════════════════════════════════════════════════════════════
+     DOM SCREEN READER
+     Read the current question text and answer buttons from the DOM.
+  ═══════════════════════════════════════════════════════════════════ */
+  function getScreen() {
+    const text = document.querySelector("[class*='questionText']")?.textContent?.trim() || '';
+
+    /* Try selectors from most-specific to most-general */
+    let buttons = [...document.querySelectorAll("[class*='_answerButton_']")];
+    if (!buttons.length) buttons = [...document.querySelectorAll("button[class*='answerButton']")];
+    if (!buttons.length) buttons = [...document.querySelectorAll("[class*='AnswerBtn']")]
+      .filter(el => el.tagName === 'BUTTON' || el.getAttribute('role') === 'button');
+
+    const answers = buttons.map(b => {
+      const t = b.querySelector("[class*='answerText']") || b.querySelector("[class*='AnswerText']");
+      return (t?.textContent || b.textContent).trim();
+    });
+
+    const typing = document.querySelector(
+      "[class*='typingAnswer'] input, input[placeholder='Type answer here'], input[placeholder*='answer' i]"
+    );
+
+    return { text, buttons, answers, typing };
+  }
+
+  /* ════════════════════════════════════════════════════════════════
+     PRESS — proper React event dispatch
+     Blooket's buttons listen for pointerdown/mousedown, not just click.
+     Also find the React-event-bearing element (may be a child).
+  ═══════════════════════════════════════════════════════════════════ */
+  function findReactTarget(el) {
+    const has = e => {
+      const k = Object.keys(e).find(x => x.startsWith('__reactProps'));
+      return k && (e[k]?.onClick || e[k]?.onPointerDown || e[k]?.onMouseDown);
+    };
+    if (has(el)) return el;
+    for (const c of el.querySelectorAll('*')) if (has(c)) return c;
+    return el;
+  }
+
+  function press(el) {
+    if (!el) return;
+    const t = findReactTarget(el);
+    const opts = { bubbles: true, cancelable: true, view: window, button: 0 };
+    const P = window.PointerEvent || MouseEvent;
+    t.dispatchEvent(new P('pointerdown', opts));
+    t.dispatchEvent(new MouseEvent('mousedown', opts));
+    t.dispatchEvent(new P('pointerup', opts));
+    t.dispatchEvent(new MouseEvent('mouseup', opts));
+    t.click();
+  }
+
+  function setInputValue(input, value) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function pressEnter(el) {
+    for (const t of ['keydown', 'keypress', 'keyup'])
+      el.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+  }
+
+  /* ════════════════════════════════════════════════════════════════
+     AUTO ANSWER LOGIC (per engine)
+  ═══════════════════════════════════════════════════════════════════ */
+  const state = { autoMode: false, autoContinue: false, prizeEsp: false };
+
+  function tryColyAnswer() {
+    if (!hookRoom()) return false;
+    if (ansSeq === qSeq) return false; /* already answered this round */
+    const s = getScreen();
+    const q = curQ || s;
+    if (!q?.text && !s.buttons.length && !s.typing) return false;
+
+    const correct = lookupAnswer(q.text || s.text, q.answers || s.answers);
+    if (!correct) return false;
+
+    if (s.typing) {
+      const ans = correct.find(c => s.answers.some(a => norm(a) === norm(c))) || correct[0];
+      setInputValue(s.typing, ans);
+      pressEnter(s.typing);
+      s.typing.form?.requestSubmit?.();
+      ansSeq = qSeq;
       return true;
     }
 
-    /* Fallback: match by answer text */
-    if (Array.isArray(q.answers) && q.answers[idx] != null) {
-      const target = String(q.answers[idx]).trim().toLowerCase();
-      const all = document.querySelectorAll('button, [role="button"]');
-      for (const el of all) {
-        if (el.textContent.trim().toLowerCase() === target) {
-          el.click();
-          return true;
-        }
-      }
+    const targetAnswers = q.answers?.length ? q.answers : s.answers;
+    const j = targetAnswers.findIndex(a => correct.map(norm).includes(norm(a)));
+    if (j >= 0 && s.buttons[j]) {
+      press(s.buttons[j]);
+      ansSeq = qSeq;
+      return true;
     }
-
     return false;
   }
 
-  /* ════════════════════════════════════════════════════════════════════
-     GOLD / TOKEN SETTER
-     We walk the fiber tree looking for class component stateNodes that
-     hold gold-like state keys and call setState() — this triggers a real
-     React re-render so the UI updates.
-     We also patch hook-based states via their queue.dispatch.
-  ═══════════════════════════════════════════════════════════════════════ */
+  function trySoloAnswer() {
+    hookSolo();
+    const s = getScreen();
+    if (!s.text) return false;
+    const correct = lookupAnswer(s.text, s.answers);
+    if (!correct) return false;
 
-  const GOLD_KEYS = ['gold', 'myGold', 'tokens', 'token', 'bank', 'coins', 'money', 'blooks'];
-
-  function setGold(amount) {
-    let count = 0;
-
-    walkFiber(getRootFiber(), function (fiber) {
-      /* Class component path */
-      if (fiber.stateNode && typeof fiber.stateNode.setState === 'function' && fiber.stateNode.state) {
-        const s = fiber.stateNode.state;
-        const patch = {};
-        GOLD_KEYS.forEach(function (k) { if (k in s) patch[k] = amount; });
-        if (Object.keys(patch).length) {
-          try { fiber.stateNode.setState(patch); count++; } catch (e) {}
-        }
-      }
-
-      /* Hook path — patch memoizedState value and dispatch to trigger render */
-      let hook = fiber.memoizedState;
-      while (hook) {
-        const ms = hook.memoizedState;
-        if (ms && typeof ms === 'object' && !Array.isArray(ms)) {
-          const keys = GOLD_KEYS.filter(function (k) { return k in ms; });
-          if (keys.length && hook.queue && typeof hook.queue.dispatch === 'function') {
-            const next = Object.assign({}, ms);
-            keys.forEach(function (k) { next[k] = amount; });
-            try { hook.queue.dispatch(next); count++; } catch (e) {}
-          }
-        }
-        hook = hook ? hook.next : null;
-      }
-    });
-
-    return count;
+    if (s.typing) {
+      setInputValue(s.typing, correct[0]);
+      pressEnter(s.typing);
+      s.typing.form?.requestSubmit?.();
+      return true;
+    }
+    const j = s.answers.findIndex(a => correct.map(norm).includes(norm(a)));
+    if (j >= 0 && s.buttons[j]) { press(s.buttons[j]); return true; }
+    return false;
   }
 
-  /* ════════════════════════════════════════════════════════════════════
-     HIGHLIGHT CORRECT ANSWERS
-     Walk DOM, check React props for correctAnswer index, outline buttons.
-  ═══════════════════════════════════════════════════════════════════════ */
+  function tryClassicAnswer() {
+    /* Fallback for classic blooket.com / play.blooket.com (old Firebase React) */
+    let answered = false;
+    walkFibers(f => {
+      if (answered) return;
+      const s = f.stateNode?.state;
+      if (!s) return;
+      const q = s.question ||
+        (Array.isArray(s.questions) && s.questions[s.questionIndex ?? s.questionNum ?? 0]);
+      if (q && typeof q.correctAnswer !== 'undefined') {
+        const idx = Number(q.correctAnswer);
+        const btns = getScreen().buttons;
+        if (btns[idx]) { press(btns[idx]); answered = true; }
+      }
+    });
+    return answered;
+  }
 
+  function tryAnswer() {
+    if (SOLO)  return trySoloAnswer();
+    if (COLY)  return tryColyAnswer();
+    return tryColyAnswer() || tryClassicAnswer(); /* try both on main blooket.com */
+  }
+
+  function clickContinue() {
+    for (const sel of [
+      "[class*='goNextButton']", "[class*='nextBtn']", "[class*='continueBtn']",
+      "[class*='feedbackContainer']", "[class*='resultContainer']",
+    ]) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) { press(el); return true; }
+    }
+    return false;
+  }
+
+  /* ════════════════════════════════════════════════════════════════
+     HIGHLIGHT
+  ═══════════════════════════════════════════════════════════════════ */
   function highlightAnswers() {
-    const q = getCurrentQuestion();
-    if (!q) {
-      /* Fallback: green-outline any element whose React props say correct */
-      let n = 0;
-      document.querySelectorAll('*').forEach(function (el) {
-        const f = getFiber(el);
-        if (!f) return;
-        let cur = f;
-        while (cur) {
-          const p = cur.memoizedProps || {};
-          if (p.correct === true || p.isCorrect === true || p.rightAnswer === true) {
-            el.style.outline = '4px solid #00ff88';
-            el.style.boxShadow = '0 0 16px rgba(0,255,136,.6)';
-            n++;
-            break;
-          }
-          cur = cur.return;
-        }
+    const s = getScreen();
+    const q = curQ || s;
+    const correct = lookupAnswer(q.text || s.text, q.answers || s.answers);
+    clearHL();
+    if (!correct) { ui.setStatus('⚠ Not learned yet — answer it once first'); return 0; }
+    let n = 0;
+    s.buttons.forEach((btn, i) => {
+      const ok = correct.map(norm).includes(norm(s.answers[i]));
+      btn.style.outline = ok ? '4px solid #00e676' : '';
+      btn.style.opacity = ok ? '1' : '0.35';
+      if (ok) n++;
+    });
+    return n;
+  }
+
+  function clearHL() {
+    document.querySelectorAll('*').forEach(el => {
+      if (el.style?.outline?.includes('00e676')) { el.style.outline = ''; el.style.opacity = ''; }
+    });
+  }
+
+  /* ════════════════════════════════════════════════════════════════
+     GOLD QUEST HELPERS
+  ═══════════════════════════════════════════════════════════════════ */
+  function getPlayers() {
+    const room = hookedRoom || findRoom();
+    const players = room?.state?.players;
+    if (!players) return [];
+    const me = (() => {
+      const iter = typeof players.entries === 'function' ? players.entries() : Object.entries(players);
+      for (const [name, p] of iter) if (p?.sessionId === room.sessionId) return name;
+    })();
+    const plain = typeof players.toJSON === 'function' ? players.toJSON() : players;
+    return Object.entries(plain)
+      .map(([name, p]) => ({ name, gold: Number(p?.gold ?? p?.score ?? 0), isMe: name === me }))
+      .sort((a, b) => b.gold - a.gold);
+  }
+
+  function prizeValue(prize, myGold, topOtherGold) {
+    if (!prize) return 0;
+    const t = (String(prize.type || '') + ' ' + String(prize.text || '')).toLowerCase();
+    const v = Math.abs(Number(prize.val || prize.amount || (t.match(/\d+(\.\d+)?/) || [0])[0]) || 0);
+    if (t.includes('swap'))    return topOtherGold - myGold;
+    if (t.includes('take') || t.includes('steal')) return topOtherGold * (v > 1 ? v / 100 : v || 0.25);
+    if (t.includes('lose'))    return -(myGold * (v > 1 ? v / 100 : v) || v);
+    if (t.includes('triple'))  return myGold * 2;
+    if (t.includes('double') || t.includes('2x')) return myGold;
+    if (t.includes('nothing')) return 0;
+    return v;
+  }
+
+  /* ════════════════════════════════════════════════════════════════
+     PRIZE ESP (Gold Quest / Crypto)
+  ═══════════════════════════════════════════════════════════════════ */
+  const ESP = 'bhub-esp';
+
+  function clearEsp() { document.querySelectorAll('.' + ESP).forEach(e => e.remove()); }
+
+  function showPrizeEsp() {
+    clearEsp();
+    const players = getPlayers();
+    const me = players.find(p => p.isMe);
+    const topOther = players.filter(p => !p.isMe)[0]?.gold || 0;
+
+    if (chestsNow?.length) {
+      /* Show a label above each chest */
+      const chestEls = [...document.querySelectorAll("[class*='chest' i], [class*='choice' i]")]
+        .filter(el => !el.closest('.' + ESP));
+      chestsNow.forEach((prize, i) => {
+        const el = chestEls[i];
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const val  = prizeValue(prize, me?.gold || 0, topOther);
+        const ov   = document.createElement('div');
+        ov.className = ESP;
+        ov.textContent = (prize.text || prize.type || '?') + ' (' + (val >= 0 ? '+' : '') + Math.round(val) + ')';
+        ov.style.cssText = [
+          'position:fixed',
+          'left:' + (rect.left + rect.width / 2) + 'px',
+          'top:'  + (rect.top  - 38) + 'px',
+          'transform:translateX(-50%)',
+          'background:' + (val > 0 ? '#1a6b40' : val < 0 ? '#7a1a1a' : '#333'),
+          'color:#fff', 'padding:3px 9px', 'border-radius:6px',
+          'font:700 12px system-ui', 'z-index:2147483646',
+          'pointer-events:none', 'white-space:nowrap',
+        ].join(';');
+        document.body.appendChild(ov);
       });
+    } else if (prizeNow) {
+      const val  = prizeValue(prizeNow, me?.gold || 0, topOther);
+      const ov   = document.createElement('div');
+      ov.className = ESP;
+      ov.textContent = 'Prize: ' + (prizeNow.text || prizeNow.type || '?') +
+                       ' (' + (val >= 0 ? '+' : '') + Math.round(val) + ')';
+      ov.style.cssText = [
+        'position:fixed', 'top:60px', 'left:50%', 'transform:translateX(-50%)',
+        'background:rgba(0,0,0,.8)', 'color:#9fe8b0', 'padding:9px 18px',
+        'border-radius:9px', 'font:700 18px system-ui', 'z-index:2147483646',
+        'pointer-events:none',
+      ].join(';');
+      document.body.appendChild(ov);
+    }
+  }
+
+  function pickBestChest() {
+    if (!chestsNow?.length) { ui.setStatus('⚠ No chest prizes visible yet'); return false; }
+    const players  = getPlayers();
+    const me       = players.find(p => p.isMe);
+    const topOther = players.filter(p => !p.isMe)[0]?.gold || 0;
+    let best = 0, bestVal = -Infinity;
+    chestsNow.forEach((prize, i) => {
+      const v = prizeValue(prize, me?.gold || 0, topOther);
+      if (v > bestVal) { bestVal = v; best = i; }
+    });
+    const chestEls = [...document.querySelectorAll("[class*='chest' i], [class*='choice' i]")]
+      .filter(el => !el.closest('.' + ESP));
+    if (chestEls[best]) {
+      press(chestEls[best]);
+      ui.setStatus('✓ Picked chest ' + (best + 1) + ': ' + (chestsNow[best].text || '?'));
+      return true;
+    }
+    return false;
+  }
+
+  /* ════════════════════════════════════════════════════════════════
+     PULL ANSWERS FROM API
+     Blooket's API can serve the full question set (with answers)
+     before the game starts. We try common endpoint patterns.
+  ═══════════════════════════════════════════════════════════════════ */
+  async function pullAnswers() {
+    ui.setStatus('⏳ Pulling…');
+    const room  = hookedRoom || findRoom();
+    const state = room?.state?.toJSON?.() ?? room?.state ?? {};
+    const ids   = new Set([
+      ...(JSON.stringify(state).match(/\b[0-9a-f]{24}\b/g) || []),
+      ...(location.pathname.match(/[0-9a-f]{24}/g) || []),
+      ...[...document.querySelectorAll('a[href*="/set/"]')]
+        .map(a => (a.getAttribute('href').match(/\/set\/([0-9a-f]{24})/) || [])[1])
+        .filter(Boolean),
+    ]);
+
+    function harvestObj(o, depth) {
+      if (!o || typeof o !== 'object' || depth > 7) return 0;
+      let n = 0;
+      const text = o.question ?? o.text;
+      if (typeof text === 'string' && Array.isArray(o.answers) && Array.isArray(o.correctAnswers) && o.correctAnswers.length) {
+        if (learnAnswer(String(text), o.answers.map(String), o.correctAnswers)) n++;
+        return n;
+      }
+      for (const v of Array.isArray(o) ? o : Object.values(o)) n += harvestObj(v, depth + 1);
       return n;
     }
 
-    const idx = Number(q.correctAnswer);
-    const btns = getAnswerButtons();
-    if (btns[idx]) {
-      btns[idx].style.outline = '4px solid #00ff88';
-      btns[idx].style.boxShadow = '0 0 16px rgba(0,255,136,.6)';
-      return 1;
+    let total = 0;
+    for (const id of ids) {
+      for (const url of [
+        `/api/gamequestionsets?gameId=${id}`,
+        `https://dashboard.blooket.com/api/games?gameId=${id}`,
+      ]) {
+        try {
+          const r = await fetch(url, { credentials: 'include' });
+          if (!r.ok) continue;
+          total += harvestObj(await r.json(), 0);
+          if (total) break;
+        } catch {}
+      }
     }
-    return 0;
+    ui.setStatus(total ? `✓ Pulled ${total} answers!` : '⚠ No API access — answers learn as you play');
+    return total;
   }
 
-  function clearHighlights() {
-    document.querySelectorAll('*').forEach(function (el) {
-      if (el.style && el.style.outline.includes('00ff88')) {
-        el.style.outline = '';
-        el.style.boxShadow = '';
-      }
-    });
-  }
-
-  /* ════════════════════════════════════════════════════════════════════
-     STATE DUMP (debug helper)
-  ═══════════════════════════════════════════════════════════════════════ */
-
-  function dumpState() {
-    const data = {};
-    walkFiber(getRootFiber(), function (fiber) {
-      /* Class */
-      if (fiber.stateNode && fiber.stateNode.state) {
-        Object.assign(data, fiber.stateNode.state);
-      }
-      /* Hooks */
-      let hook = fiber.memoizedState;
-      while (hook) {
-        const ms = hook.memoizedState;
-        if (ms && typeof ms === 'object' && !Array.isArray(ms)) Object.assign(data, ms);
-        hook = hook ? hook.next : null;
-      }
-    });
-    return data;
-  }
-
-  /* ════════════════════════════════════════════════════════════════════
+  /* ════════════════════════════════════════════════════════════════
      UI
-  ═══════════════════════════════════════════════════════════════════════ */
-
-  const css = `
-#bhub{
-  position:fixed;top:16px;right:16px;width:270px;
-  background:linear-gradient(150deg,#0a0a16,#141430);
-  border:1.5px solid #4b2d9e;border-radius:14px;padding:14px;
+  ═══════════════════════════════════════════════════════════════════ */
+  const CSS = `
+#bhub{position:fixed;top:14px;right:14px;width:290px;
+  background:linear-gradient(150deg,#09091a,#13132a);
+  border:1.5px solid #4620a0;border-radius:14px;padding:0;
   z-index:2147483647;font-family:system-ui,-apple-system,sans-serif;
-  color:#ddd;box-shadow:0 10px 44px rgba(75,45,158,.5);
-  touch-action:none;
-}
+  color:#ddd;box-shadow:0 12px 48px rgba(70,32,160,.5);
+  touch-action:none;overflow:hidden;}
 #bhub *{box-sizing:border-box}
-#bhub .hdr{
-  display:flex;justify-content:space-between;align-items:center;
-  margin-bottom:12px;cursor:grab;
-}
+#bhub .hdr{display:flex;align-items:center;gap:8px;padding:11px 13px 8px;cursor:grab;background:rgba(255,255,255,.04);}
 #bhub .hdr:active{cursor:grabbing}
-#bhub .title{font-size:15px;font-weight:700;color:#e040fb;letter-spacing:.3px}
-#bhub .xbtn{
-  background:none;border:none;color:#e040fb;font-size:20px;
-  cursor:pointer;padding:0 2px;line-height:1;
-}
-#bhub .card{
-  background:#0e0e22;border:1px solid #2a1e5e;border-radius:9px;
-  padding:10px;margin-bottom:8px;
-}
-#bhub .lbl{
-  font-size:10px;color:#7070a0;text-transform:uppercase;
-  letter-spacing:.6px;margin-bottom:7px;
-}
-#bhub .st{font-size:11px;color:#7070a0;margin-top:5px;min-height:14px}
-#bhub .btn{
-  background:#4b2d9e;border:none;color:#fff;border-radius:7px;
-  padding:7px 10px;cursor:pointer;font-size:12px;font-weight:600;
-  transition:filter .15s;
-}
+#bhub .htitle{flex:1;font-size:14px;font-weight:700;color:#c084fc;letter-spacing:.3px}
+#bhub .hmode{font-size:10px;color:#7070a0;background:#1a1a30;padding:2px 6px;border-radius:4px}
+#bhub .xbtn{background:none;border:none;color:#9050e0;font-size:19px;cursor:pointer;padding:0 2px;line-height:1}
+#bhub .stbar{font-size:11px;padding:4px 13px;background:rgba(255,255,255,.025);
+  color:#8080b0;border-bottom:1px solid #1e1e3a;min-height:22px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#bhub .tabs{display:flex;border-bottom:1px solid #1e1e3a;}
+#bhub .tab{flex:1;text-align:center;padding:7px 4px;font-size:11px;font-weight:600;color:#6060a0;
+  cursor:pointer;transition:color .15s;border-bottom:2px solid transparent;user-select:none}
+#bhub .tab:hover{color:#a080e0}
+#bhub .tab.on{color:#c084fc;border-bottom-color:#c084fc}
+#bhub .pane{display:none;padding:10px 12px 12px}
+#bhub .pane.on{display:block}
+#bhub .row{display:flex;gap:7px;align-items:center;margin-bottom:7px}
+#bhub .row:last-child{margin-bottom:0}
+#bhub .lbl{flex:1;font-size:12px}
+#bhub .sub{font-size:10px;color:#7070a0}
+#bhub .btn{background:#4620a0;border:none;color:#fff;border-radius:7px;
+  padding:7px 11px;cursor:pointer;font-size:12px;font-weight:600;transition:filter .15s;white-space:nowrap}
 #bhub .btn:hover{filter:brightness(1.3)}
-#bhub .btn:active{filter:brightness(.85)}
-#bhub .red{background:#c0392b}
-#bhub .grn{background:#1a6b40}
-#bhub input[type=number]{
-  background:#07071a;border:1px solid #4b2d9e;color:#ddd;
-  border-radius:7px;padding:6px 8px;font-size:12px;width:100%;
-}
-#bhub .row{display:flex;gap:6px;align-items:center}
-#bhub .row input{flex:1}
-#bhub .grid2{display:grid;grid-template-columns:1fr 1fr;gap:5px}
-#bhub label{display:flex;align-items:center;gap:7px;cursor:pointer;font-size:12px}
-#bhub input[type=checkbox]{width:14px;height:14px;accent-color:#e040fb;cursor:pointer}
-#bhub .foot{font-size:10px;color:#2d1e5e;text-align:center;padding-top:2px}
+#bhub .btn:active{filter:brightness(.8)}
+#bhub .btn.red{background:#8b1a1a}
+#bhub .btn.grn{background:#1a5a30}
+#bhub .btn.w{width:100%;margin-bottom:7px}
+#bhub .toggle{position:relative;width:38px;height:21px;flex-shrink:0}
+#bhub .toggle input{opacity:0;width:0;height:0;position:absolute}
+#bhub .tslider{position:absolute;inset:0;background:#222240;border-radius:21px;cursor:pointer;transition:background .2s}
+#bhub .tslider::before{content:'';position:absolute;width:15px;height:15px;left:3px;top:3px;
+  background:#888;border-radius:50%;transition:.2s}
+#bhub .toggle input:checked+.tslider{background:#4620a0}
+#bhub .toggle input:checked+.tslider::before{transform:translateX(17px);background:#c084fc}
+#bhub .kv{display:flex;justify-content:space-between;font-size:11px;color:#8080b0;padding:2px 0}
+#bhub .board{font-size:11px;max-height:90px;overflow-y:auto;border:1px solid #2a1a4a;border-radius:6px;padding:5px 7px}
+#bhub .board .me{color:#c084fc;font-weight:700}
+#bhub input[type=number]{background:#07071a;border:1px solid #4620a0;color:#ddd;
+  border-radius:7px;padding:5px 7px;font-size:12px;width:100%}
+#bhub .sep{border:none;border-top:1px solid #1e1e3a;margin:8px 0}
+#bhub .foot{font-size:10px;color:#2a1a4a;text-align:center;padding:5px 0 7px}
 `;
 
-  const html = `
-<style>${css}</style>
+  const TABS = [
+    { id: 'answer', label: '⚡ Answer' },
+    { id: 'gold',   label: '🪙 Gold'  },
+    { id: 'cyber',  label: '💻 Cyber' },
+    { id: 'data',   label: '📦 Data'  },
+  ];
+
+  const modeLabel = GOLD ? 'gold' : CYBER ? 'cyber' : SOLO ? 'solo' : 'classic';
+
+  const tmpl = `
+<style>${CSS}</style>
 <div class="hdr" id="bhub-drag">
-  <span class="title">🚀 Blooket Hub</span>
+  <span class="htitle">🚀 Blooket Hub</span>
+  <span class="hmode">${modeLabel}</span>
   <button class="xbtn" id="bhub-x">✕</button>
 </div>
-
-<div class="card">
-  <div class="lbl">Auto Answer — all game modes</div>
-  <label>
-    <input type="checkbox" id="bhub-auto">
-    Enable (fires every 350 ms)
-  </label>
-  <div class="st" id="bhub-auto-st">Status: Off</div>
+<div class="stbar" id="bhub-status">Ready — open a game then hook</div>
+<div class="tabs">
+  ${TABS.map((t, i) => `<div class="tab${i === 0 ? ' on' : ''}" data-tab="${t.id}">${t.label}</div>`).join('')}
 </div>
 
-<div class="card">
-  <div class="lbl">Gold / Tokens / Bank / Coins</div>
+<!-- ── ANSWER TAB ─────────────────────────────────────────────── -->
+<div class="pane on" id="pane-answer">
   <div class="row">
-    <input type="number" id="bhub-gold-val" value="99999" min="0" max="99999999">
-    <button class="btn red" id="bhub-gold-btn">Set</button>
+    <div class="lbl">Auto Answer <div class="sub">Learns &amp; replays answers<br>Answer once per new question to teach it</div></div>
+    <label class="toggle"><input type="checkbox" id="bhub-auto"><span class="tslider"></span></label>
   </div>
-  <div class="st" id="bhub-gold-st">Join a game then click Set</div>
+  <hr class="sep">
+  <div class="row">
+    <div class="lbl">Auto Continue <div class="sub">Clicks feedback screen automatically</div></div>
+    <label class="toggle"><input type="checkbox" id="bhub-autocont"><span class="tslider"></span></label>
+  </div>
+  <hr class="sep">
+  <div class="row">
+    <button class="btn" id="bhub-ans-now" style="flex:1">Answer Now</button>
+    <button class="btn grn" id="bhub-hl" style="flex:1">Highlight</button>
+  </div>
+  <div class="row">
+    <button class="btn w" id="bhub-hook">${COLY ? 'Hook Game Room' : SOLO ? 'Hook Solo Fetch' : 'Hook Game'}</button>
+  </div>
 </div>
 
-<div class="card">
-  <div class="lbl">Actions</div>
-  <div class="grid2">
-    <button class="btn" id="bhub-ans-now">Answer Now</button>
-    <button class="btn grn" id="bhub-show">Show Answers</button>
-    <button class="btn" id="bhub-dump">Log State</button>
-    <button class="btn" id="bhub-clr">Clear HL</button>
+<!-- ── GOLD TAB ───────────────────────────────────────────────── -->
+<div class="pane" id="pane-gold">
+  <div class="row">
+    <div class="lbl">Prize ESP <div class="sub">Shows each chest's prize &amp; value</div></div>
+    <label class="toggle"><input type="checkbox" id="bhub-esp"><span class="tslider"></span></label>
+  </div>
+  <hr class="sep">
+  <div class="row">
+    <button class="btn" style="flex:1" id="bhub-bestchest">Pick Best Chest</button>
+    <button class="btn grn" style="flex:1" id="bhub-cont">Click Continue</button>
+  </div>
+  <hr class="sep">
+  <div class="lbl" style="margin-bottom:5px">Gold Board</div>
+  <div class="board" id="bhub-board">Not in a Gold Quest game</div>
+  <div class="row" style="margin-top:7px">
+    <button class="btn w" id="bhub-refresh-board">Refresh Board</button>
   </div>
 </div>
 
-<div class="foot">Blooket Hub v3.0</div>
+<!-- ── CYBER TAB ──────────────────────────────────────────────── -->
+<div class="pane" id="pane-cyber">
+  <div class="row">
+    <div class="lbl">Prize ESP <div class="sub">Shows box prizes before clicking</div></div>
+    <label class="toggle"><input type="checkbox" id="bhub-cesp"><span class="tslider"></span></label>
+  </div>
+  <hr class="sep">
+  <div class="lbl" style="margin-bottom:4px">Password Cracker</div>
+  <div class="sub" style="margin-bottom:6px">Intersects seen password lists to find the real one</div>
+  <div class="board" id="bhub-hackboard">No hack data yet — start a hack to see candidates</div>
+  <hr class="sep">
+  <div class="row">
+    <button class="btn w" id="bhub-pickbox">Pick Best Box</button>
+  </div>
+</div>
+
+<!-- ── DATA TAB ───────────────────────────────────────────────── -->
+<div class="pane" id="pane-data">
+  <div class="kv"><span>Cached answers</span><span id="bhub-cached">${Object.keys(cache).length}</span></div>
+  <div class="kv"><span>Engine</span><span>${COLY ? 'Colyseus' : SOLO ? 'Next.js Solo' : 'Classic'}</span></div>
+  <div class="kv"><span>Host</span><span style="max-width:160px;overflow:hidden;text-overflow:ellipsis">${H}</span></div>
+  <hr class="sep">
+  <button class="btn w" id="bhub-pull">Pull Answers from API</button>
+  <button class="btn w" id="bhub-hl-cl">Clear Highlights</button>
+  <button class="btn w red" id="bhub-clear">Clear Answer Cache</button>
+  <hr class="sep">
+  <div class="sub">Export cache to clipboard</div>
+  <button class="btn w" id="bhub-export" style="margin-top:5px">Export</button>
+</div>
+
+<div class="foot">Blooket Hub v4.0</div>
 `;
 
   const panel = document.createElement('div');
   panel.id = 'bhub';
-  panel.innerHTML = html;
+  panel.innerHTML = tmpl;
   document.body.appendChild(panel);
 
-  /* ── Close ─────────────────────────────────────────────────────────── */
-  document.getElementById('bhub-x').addEventListener('click', function () { panel.remove(); });
+  /* ── Namespace for UI callbacks ───────────────────────────────── */
+  const ui = {
+    setStatus(msg) {
+      const el = document.getElementById('bhub-status');
+      if (el) el.textContent = msg;
+    },
+    setCached(n) {
+      const el = document.getElementById('bhub-cached');
+      if (el) el.textContent = n;
+    },
+    updateHackTab() {
+      const el = document.getElementById('bhub-hackboard');
+      if (!el) return;
+      const entries = Object.entries(hackData);
+      if (!entries.length) { el.textContent = 'No hack data yet'; return; }
+      el.innerHTML = entries.map(([target, t]) => {
+        /* Intersect all sets to find candidate(s) */
+        let candidates = t.sets[0] ? [...t.sets[0]] : [];
+        for (const s of t.sets.slice(1)) candidates = candidates.filter(x => s.includes(x));
+        candidates = candidates.filter(x => !t.wrong?.has(x));
+        const best = t.known != null ? t.known : (candidates[0] ?? '?');
+        return `<div><b>${target}</b>: index <b>${best}</b> (${candidates.length} candidate${candidates.length !== 1 ? 's' : ''})</div>`;
+      }).join('');
+    },
+    updateBoard() {
+      const el = document.getElementById('bhub-board');
+      if (!el) return;
+      const players = getPlayers();
+      if (!players.length) { el.textContent = 'Not in a Gold Quest game'; return; }
+      el.innerHTML = players.map(p =>
+        `<div class="${p.isMe ? 'me' : ''}">${p.isMe ? '👤 ' : ''}${p.name}: ${p.gold.toLocaleString()} 🪙</div>`
+      ).join('');
+    },
+  };
 
-  /* ── Drag — works on both mouse and touch ───────────────────────────── */
+  /* ── Tabs ─────────────────────────────────────────────────────── */
+  panel.querySelectorAll('.tab').forEach(tab => {
+    tab.addEventListener('click', function () {
+      panel.querySelectorAll('.tab').forEach(t => t.classList.remove('on'));
+      panel.querySelectorAll('.pane').forEach(p => p.classList.remove('on'));
+      this.classList.add('on');
+      const pane = document.getElementById('pane-' + this.dataset.tab);
+      if (pane) pane.classList.add('on');
+    });
+  });
+
+  /* ── Close ────────────────────────────────────────────────────── */
+  document.getElementById('bhub-x').addEventListener('click', () => {
+    clearEsp();
+    clearHL();
+    panel.remove();
+  });
+
+  /* ── Drag (mouse + touch) ─────────────────────────────────────── */
   (function setupDrag() {
     const handle = document.getElementById('bhub-drag');
     let active = false, startX = 0, startY = 0, originL = 0, originT = 0;
-
-    function getPos(e) {
-      const src = e.touches ? e.touches[0] : e;
-      return { x: src.clientX, y: src.clientY };
-    }
-
+    function getXY(e) { const s = e.touches ? e.touches[0] : e; return { x: s.clientX, y: s.clientY }; }
     function onStart(e) {
       active = true;
-      const pos = getPos(e);
-      startX = pos.x; startY = pos.y;
-      const rect = panel.getBoundingClientRect();
-      originL = rect.left; originT = rect.top;
+      const { x, y } = getXY(e);
+      startX = x; startY = y;
+      const r = panel.getBoundingClientRect();
+      originL = r.left; originT = r.top;
       panel.style.right = 'auto';
       panel.style.left = originL + 'px';
       panel.style.top  = originT + 'px';
       e.preventDefault();
     }
-
     function onMove(e) {
       if (!active) return;
-      const pos = getPos(e);
-      const dx = pos.x - startX, dy = pos.y - startY;
-      panel.style.left = Math.max(0, Math.min(window.innerWidth  - panel.offsetWidth,  originL + dx)) + 'px';
-      panel.style.top  = Math.max(0, Math.min(window.innerHeight - panel.offsetHeight, originT + dy)) + 'px';
+      const { x, y } = getXY(e);
+      panel.style.left = Math.max(0, Math.min(window.innerWidth  - panel.offsetWidth,  originL + x - startX)) + 'px';
+      panel.style.top  = Math.max(0, Math.min(window.innerHeight - panel.offsetHeight, originT + y - startY)) + 'px';
       e.preventDefault();
     }
-
     function onEnd() { active = false; }
-
     handle.addEventListener('mousedown',  onStart, { passive: false });
     handle.addEventListener('touchstart', onStart, { passive: false });
     document.addEventListener('mousemove',  onMove);
@@ -421,63 +802,125 @@
     document.addEventListener('touchend', onEnd);
   }());
 
-  /* ── Auto answer toggle ─────────────────────────────────────────────── */
-  var autoInt = null;
+  /* ── Auto Answer toggle ───────────────────────────────────────── */
+  let autoInt = null;
   document.getElementById('bhub-auto').addEventListener('change', function () {
-    var st = document.getElementById('bhub-auto-st');
+    state.autoMode = this.checked;
     if (this.checked) {
-      autoInt = setInterval(tryAutoAnswer, 350);
-      st.textContent = 'Running ✓ — waiting for question…';
-      st.style.color = '#00e676';
+      if (COLY) hookRoom(); else if (SOLO) hookSolo();
+      autoInt = setInterval(() => { if (COLY) tryColyAnswer(); else if (SOLO) trySoloAnswer(); else tryAnswer(); }, 400);
+      ui.setStatus('⏩ Auto Answer on — answer once to teach each question');
     } else {
       clearInterval(autoInt);
-      st.textContent = 'Status: Off';
-      st.style.color = '#7070a0';
+      ui.setStatus('Auto Answer off');
     }
   });
 
-  /* ── Gold button ────────────────────────────────────────────────────── */
-  document.getElementById('bhub-gold-btn').addEventListener('click', function () {
-    var amt = parseInt(document.getElementById('bhub-gold-val').value, 10);
-    if (isNaN(amt) || amt < 0) amt = 99999;
-    var n = setGold(amt);
-    var st = document.getElementById('bhub-gold-st');
-    if (n) {
-      st.textContent = '✓ Set ' + amt.toLocaleString() + ' on ' + n + ' state(s)';
-      st.style.color = '#00e676';
-    } else {
-      st.textContent = '⚠ Not in-game yet — join first';
-      st.style.color = '#ffa726';
-    }
+  /* ── Auto Continue toggle ─────────────────────────────────────── */
+  document.getElementById('bhub-autocont').addEventListener('change', function () {
+    state.autoContinue = this.checked;
   });
 
-  /* ── Answer Now ─────────────────────────────────────────────────────── */
+  /* ── Answer Now ───────────────────────────────────────────────── */
   document.getElementById('bhub-ans-now').addEventListener('click', function () {
-    var ok = tryAutoAnswer();
-    this.textContent = ok ? '✓ Done!' : '⚠ No question';
-    var self = this;
-    setTimeout(function () { self.textContent = 'Answer Now'; }, 1600);
+    const ok = tryAnswer();
+    this.textContent = ok ? '✓ Done!' : '⚠ Not cached yet';
+    setTimeout(() => { this.textContent = 'Answer Now'; }, 1600);
+    if (!ok) ui.setStatus('⚠ Answer the question once manually so it gets cached');
   });
 
-  /* ── Show Answers ───────────────────────────────────────────────────── */
-  document.getElementById('bhub-show').addEventListener('click', function () {
-    var n = highlightAnswers();
-    this.textContent = n ? '✓ Found ' + n : '⚠ Not found';
-    var self = this;
-    setTimeout(function () { self.textContent = 'Show Answers'; }, 1600);
+  /* ── Highlight ────────────────────────────────────────────────── */
+  document.getElementById('bhub-hl').addEventListener('click', function () {
+    const n = highlightAnswers();
+    this.textContent = n ? '✓ Found' : '⚠ None';
+    setTimeout(() => { this.textContent = 'Highlight'; }, 1600);
   });
 
-  /* ── Log State ──────────────────────────────────────────────────────── */
-  document.getElementById('bhub-dump').addEventListener('click', function () {
-    var data = dumpState();
-    var keys = Object.keys(data);
-    console.log('[Blooket Hub v3] Full state:', data);
-    alert('Logged to console (open DevTools → Console)\n\n' +
-          keys.length + ' keys:\n' + keys.slice(0, 30).join(', ') +
-          (keys.length > 30 ? '…' : ''));
+  /* ── Hook button ──────────────────────────────────────────────── */
+  document.getElementById('bhub-hook').addEventListener('click', function () {
+    if (SOLO) { hookSolo(); return; }
+    hookRoom();
   });
 
-  /* ── Clear highlights ───────────────────────────────────────────────── */
-  document.getElementById('bhub-clr').addEventListener('click', clearHighlights);
+  /* ── Prize ESP toggle (Gold + Cyber both use it) ──────────────── */
+  let espInt = null;
+  function setupEspToggle(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', function () {
+      state.prizeEsp = this.checked;
+      if (this.checked) {
+        hookRoom();
+        espInt = setInterval(showPrizeEsp, 300);
+      } else {
+        clearInterval(espInt);
+        clearEsp();
+      }
+    });
+  }
+  setupEspToggle('bhub-esp');
+  setupEspToggle('bhub-cesp');
+
+  /* ── Best Chest ───────────────────────────────────────────────── */
+  document.getElementById('bhub-bestchest').addEventListener('click', () => { hookRoom(); pickBestChest(); });
+  document.getElementById('bhub-pickbox').addEventListener('click', () => { hookRoom(); pickBestChest(); });
+
+  /* ── Click Continue ───────────────────────────────────────────── */
+  document.getElementById('bhub-cont').addEventListener('click', () => {
+    const ok = clickContinue();
+    ui.setStatus(ok ? '✓ Clicked continue' : '⚠ No continue button found');
+  });
+
+  /* ── Gold Board ───────────────────────────────────────────────── */
+  document.getElementById('bhub-refresh-board').addEventListener('click', () => {
+    hookRoom();
+    ui.updateBoard();
+  });
+
+  /* ── Data tab buttons ─────────────────────────────────────────── */
+  document.getElementById('bhub-pull').addEventListener('click', () => { pullAnswers(); });
+
+  document.getElementById('bhub-hl-cl').addEventListener('click', () => {
+    clearHL();
+    clearEsp();
+    ui.setStatus('Highlights cleared');
+  });
+
+  document.getElementById('bhub-clear').addEventListener('click', function () {
+    if (this.dataset.armed) {
+      cache = {};
+      saveCache();
+      ui.setCached(0);
+      ui.setStatus('Cache cleared');
+      delete this.dataset.armed;
+      this.textContent = 'Clear Answer Cache';
+    } else {
+      this.dataset.armed = '1';
+      this.textContent = 'Click again to confirm';
+      setTimeout(() => { delete this.dataset.armed; this.textContent = 'Clear Answer Cache'; }, 3000);
+    }
+  });
+
+  document.getElementById('bhub-export').addEventListener('click', () => {
+    const json = JSON.stringify(cache, null, 2);
+    navigator.clipboard?.writeText(json).then(
+      () => ui.setStatus('✓ Copied ' + Object.keys(cache).length + ' answers to clipboard'),
+      () => ui.setStatus('⚠ Clipboard blocked — open console to see data')
+    );
+    console.log('[Blooket Hub] Answer cache:', cache);
+  });
+
+  /* ── Auto-init based on host ──────────────────────────────────── */
+  if (SOLO) {
+    hookSolo();
+  } else if (COLY || document.getElementById('root')) {
+    /* Defer hook until the React app has mounted */
+    setTimeout(() => {
+      if (hookRoom()) {
+        /* Try to pull answers immediately on load */
+        pullAnswers().catch(() => {});
+      }
+    }, 800);
+  }
 
 })();

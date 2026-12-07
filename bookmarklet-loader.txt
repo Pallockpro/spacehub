@@ -1,0 +1,1 @@
+javascript:(function(){var s=document.createElement("script");s.src="https://cdn.jsdelivr.net/gh/Pallockpro/spacehub@main/blooket-hub.js?_="+Date.now();document.body.appendChild(s)})();

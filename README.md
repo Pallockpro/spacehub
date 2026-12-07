@@ -1,85 +1,120 @@
-# 🚀 Blooket Hub v3.0
+# 🚀 Blooket Hub v4.0
 
-A drag-able cheat panel for [Blooket](https://blooket.com).  
-Run the bookmark once to open it, again to close it.
-
----
-
-## ✅ Supported game modes
-
-Gold Quest · Racing · Battle Royale · Cafe · Factory · Tower of Doom · Blook Rush · Monster Brawl · Deceptiv-o · Classic
+A cheat panel for [Blooket](https://blooket.com) with four tabs:
+**Answer · Gold · Cyber · Data**. Run the bookmark to open it; run again to close.
 
 ---
 
-## Features
+## ✅ Supported hosts & game modes
 
-| Feature | Details |
+| Host | Modes |
 |---|---|
-| **Auto Answer** | Polls every 350 ms, reads the correct answer index from React state, clicks it |
-| **Gold / Tokens / Bank / Coins** | Calls `setState()` on the live React component — UI actually updates |
-| **Show Answers** | Outlines the correct answer button in green |
+| `gold.blooket.com` | Gold Quest |
+| `cyber.blooket.com` | Crypto / Cyber Attack |
+| `solo.blooket.com` | Solo (all question types) |
+| `blooket.com` / `play.blooket.com` | Classic / Racing / Battle Royale / Cafe / Factory / Tower of Doom / Blook Rush / Monster Brawl |
+
+---
+
+## How it actually works (v4 architecture)
+
+**Old broken approach (v2/v3):** Read `correctAnswer` from React state.  
+**Why it failed:** Blooket grades answers **server-side**. The correct answer is never in the client's state before you submit.
+
+**New approach:**
+- **Colyseus hosts** (`gold.`, `cyber.`): Find the Colyseus game room through the React fiber tree → hook `onMessage` → listen for `answerResult` (which contains `correctAnswers`) → cache the answer → replay it next time the same question appears. Also intercept `prizeSelected` / chest arrays for Prize ESP.
+- **Solo** (`solo.`): Hook `window.fetch`, intercept Next.js Server Action responses with `correctAnswers` in the RSC payload.
+- **Classic fallback**: React fiber walk for the old Firebase state shape.
+
+Answers **learn as you play** — answer each question at least once to teach the hub, then it answers automatically from then on. The cache is saved to `localStorage` so answers carry over across sessions.
+
+---
+
+## Features by tab
+
+### ⚡ Answer (all modes)
+| Feature | Description |
+|---|---|
+| **Auto Answer** | Polls every 400 ms. Answers known questions instantly. Unknown ones are skipped (you answer, it learns). |
+| **Auto Continue** | Automatically clicks the feedback/result screen so the game keeps moving |
 | **Answer Now** | One-shot manual trigger |
-| **Log State** | Dumps full game state to the browser console (F12) |
+| **Highlight** | Outlines the correct answer in green, fades wrong ones |
+| **Hook Game** | Manually connects to the Colyseus room or Solo fetch interceptor |
+
+### 🪙 Gold (Gold Quest only)
+| Feature | Description |
+|---|---|
+| **Prize ESP** | Shows each chest's prize and its gold value above the chest before you click |
+| **Pick Best Chest** | Automatically clicks the highest-value chest |
+| **Click Continue** | Skips the prize reveal screen |
+| **Gold Board** | Lists all players and their gold amounts live |
+
+### 💻 Cyber (Crypto / Cyber Attack)
+| Feature | Description |
+|---|---|
+| **Prize ESP** | Shows box prizes |
+| **Password Cracker** | Collects `hackPasswordOptions` messages per target, intersects the lists to narrow down the real password index |
+| **Pick Best Box** | Clicks the highest-value prize box |
+
+### 📦 Data (all modes)
+| Feature | Description |
+|---|---|
+| **Cached answers** | Count of answers saved to localStorage |
+| **Pull Answers from API** | Tries to pre-fetch the full question set before the game starts |
 | **Clear Highlights** | Removes green outlines |
-| **Draggable** | Mouse *and* touch — works cleanly on iPhone/iPad |
-| **Toggle** | Re-run the bookmark to close the panel |
+| **Clear Cache** | Wipes the answer cache (two-click confirm) |
+| **Export** | Copies cache JSON to clipboard |
 
 ---
 
-## How it works
+## Installing in Safari
 
-Blooket is a React app. The hub walks the React fiber tree starting from
-`document.getElementById('root')`, locates the game component (class-based
-or hooks-based), reads `question.correctAnswer`, and either calls
-`.click()` on the right button or calls `setState()` with the patched
-gold value. No external scripts loaded, no network requests.
+### 🖥 Mac Safari
+
+1. **View → Show Favorites Bar** (⇧⌘B)
+2. Bookmark any page (⌘D), save to Favorites Bar
+3. Right-click that bookmark → **Edit Address**
+4. Select all, delete, paste **one of the codes below**
+5. Click Done
+
+### 📱 iPhone / iPad Safari
+
+1. Open any page → Share (□↑) → **Add to Bookmarks** → Save
+2. Tap the **Bookmarks icon** → find it → tap **Edit**
+3. Clear the URL field → paste the code → Done
+
+### Running it
+
+Go to **blooket.com**, join a game, then tap your bookmark. The panel opens top-right. Tap again to close.
 
 ---
 
-## 📋 Bookmarklet — copy the FULL line below
+## 📋 Option A — Short loader bookmark (recommended)
 
-> The code is in [`bookmarklet.txt`](bookmarklet.txt). Copy every character  
-> (it starts with `javascript:` and is one long line).
+**185 chars. Auto-updates when the script improves.**
+Copy from [`bookmarklet-loader.txt`](bookmarklet-loader.txt):
+
+```
+javascript:(function(){var s=document.createElement("script");s.src="https://cdn.jsdelivr.net/gh/Pallockpro/spacehub@main/blooket-hub.js?_="+Date.now();document.body.appendChild(s)})();
+```
+
+Requires a network connection (loads the latest script from jsDelivr CDN).
 
 ---
 
-## Safari — step by step
+## 📋 Option B — Self-contained bookmark (offline-capable)
 
-### Mac
-
-1. **View → Show Favorites Bar** (or ⇧⌘B) so you can see the bar
-2. Bookmark *any* page with **⌘D**, save it to the Favorites Bar
-3. Right-click the new bookmark → **Edit Address**
-4. **Select all** in the address field and **delete** it
-5. **Paste** the entire contents of `bookmarklet.txt`
-6. Click **Done**
-
-### iPhone / iPad
-
-1. Open any page → tap **Share** (□↑) → **Add to Bookmarks** → Save
-2. Tap the **Bookmarks icon** (open book) → find the bookmark → tap **Edit**
-3. Tap the URL field, **Select All**, **Delete**
-4. **Paste** the code from `bookmarklet.txt`
-5. Tap **Done**
-
-### How to run
-
-Go to **blooket.com**, join or start a game, then tap your **Blooket Hub**
-bookmark. The panel appears in the top-right corner (draggable on both
-mouse and touch). Tap the bookmark again to close it.
+**43 KB. All code embedded. No external requests.**
+Copy the full contents of [`bookmarklet.txt`](bookmarklet.txt).
 
 ---
 
 ## Tips
 
-- **Gold:** Join a game first, *then* click Set. The number goes into every
-  gold/token/bank/coins field React is tracking and triggers a re-render.
-- **Auto Answer:** Enable it before the question appears. It fires every
-  350 ms and clicks as soon as it sees a question with a `correctAnswer`.
-- **Log State:** Use this to find key names if gold isn't applying — check
-  the console for fields like `myGold`, `tokens`, `bank`, etc.
-- If the panel goes off-screen, re-run the bookmark to close + reopen it
-  at the default position.
+- **Teaching new questions:** Auto Answer only answers questions it has seen before. Each new question you answer normally teaches the hub — after that it answers automatically.
+- **Gold ESP:** You must be in-game on `gold.blooket.com` for chest prizes to show. The server sends all prizes to all clients (this is the actual exploit).
+- **Password crack:** The correct password index appears in every `hackPasswordOptions` message for the same target. After 2–3 hacks the intersection narrows to 1 candidate.
+- **If the panel vanishes off-screen:** Run the bookmark twice (close then reopen) to reset position.
 
 ---
 
@@ -87,6 +122,7 @@ mouse and touch). Tap the bookmark again to close it.
 
 | File | Description |
 |---|---|
-| `blooket-hub.js` | Full annotated source (read this) |
-| `bookmarklet.txt` | Paste-ready `javascript:` URL |
+| `blooket-hub.js` | Full annotated source |
+| `bookmarklet.txt` | Self-contained `javascript:` URL (~43 KB) |
+| `bookmarklet-loader.txt` | Short 185-char loader via jsDelivr |
 | `README.md` | This file |
