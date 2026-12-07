@@ -1,7 +1,6 @@
-# 🚀 Blooket Hub v4.0
+# ⚡ Blooket Hub v5
 
-A cheat panel for [Blooket](https://blooket.com) with four tabs:
-**Answer · Gold · Cyber · Data**. Run the bookmark to open it; run again to close.
+A custom cheat panel for [Blooket](https://blooket.com) with four tabs: **Answer · Gold · Tools · Data**. Run the bookmark to open it; run again to close. Fully draggable on mobile and desktop.
 
 ---
 
@@ -12,58 +11,63 @@ A cheat panel for [Blooket](https://blooket.com) with four tabs:
 | `gold.blooket.com` | Gold Quest |
 | `cyber.blooket.com` | Crypto / Cyber Attack |
 | `solo.blooket.com` | Solo (all question types) |
-| `blooket.com` / `play.blooket.com` | Classic / Racing / Battle Royale / Cafe / Factory / Tower of Doom / Blook Rush / Monster Brawl |
+| `blooket.com` / `play.blooket.com` | Classic · Racing · Battle Royale · Cafe · Factory · Tower of Doom · Blook Rush · Monster Brawl |
 
 ---
 
-## How it actually works (v4 architecture)
+## How it works
 
-**Old broken approach (v2/v3):** Read `correctAnswer` from React state.  
-**Why it failed:** Blooket grades answers **server-side**. The correct answer is never in the client's state before you submit.
+Blooket grades answers **server-side** — the correct answer is never in the client's state before you submit. The hub uses three interception layers:
 
-**New approach:**
-- **Colyseus hosts** (`gold.`, `cyber.`): Find the Colyseus game room through the React fiber tree → hook `onMessage` → listen for `answerResult` (which contains `correctAnswers`) → cache the answer → replay it next time the same question appears. Also intercept `prizeSelected` / chest arrays for Prize ESP.
-- **Solo** (`solo.`): Hook `window.fetch`, intercept Next.js Server Action responses with `correctAnswers` in the RSC payload.
-- **Classic fallback**: React fiber walk for the old Firebase state shape.
+1. **WebSocket hook** — intercepts all Colyseus frames the moment a connection opens; scans binary (msgpack) and text frames for `correctAnswers` / `correctAnswer` fields and caches them.
+2. **Fetch hook** — intercepts Next.js Server Action responses (Solo mode) for the same fields.
+3. **Colyseus room hook** — walks the React fiber tree to find the live game room object and attaches an `onMessage('*')` listener.
 
-Answers **learn as you play** — answer each question at least once to teach the hub, then it answers automatically from then on. The cache is saved to `localStorage` so answers carry over across sessions.
+Answers **learn as you play**: answer each question once normally, the hub caches the correct answer, then auto-answers from cache every time the same question appears. The cache persists across sessions in `localStorage` (`bhub5`).
 
 ---
 
 ## Features by tab
 
-### ⚡ Answer (all modes)
+### ⚡ Ans (all modes)
 | Feature | Description |
 |---|---|
-| **Auto Answer** | Polls every 400 ms. Answers known questions instantly. Unknown ones are skipped (you answer, it learns). |
-| **Auto Continue** | Automatically clicks the feedback/result screen so the game keeps moving |
-| **Answer Now** | One-shot manual trigger |
-| **Highlight** | Outlines the correct answer in green, fades wrong ones |
-| **Hook Game** | Manually connects to the Colyseus room or Solo fetch interceptor |
+| **Auto Answer** | Polls every 400 ms. Clicks the cached correct answer automatically. |
+| **Auto Continue** | Automatically clicks Next / Continue / Keep Playing buttons. |
+| **Highlight Ans** | Outlines the correct answer in green, fades wrong ones. |
+| **Answer Now** | One-shot manual trigger from cache. |
+| **Show Hint** | Shows highlight without auto-clicking. |
+| **Hook Game Room** | Manually re-attempts Colyseus room hook + WS status. |
+| **Status / Log** | Live display of WS hook state, cache count, current question. |
 
-### 🪙 Gold (Gold Quest only)
+### 🪙 Gold (Gold Quest)
 | Feature | Description |
 |---|---|
-| **Prize ESP** | Shows each chest's prize and its gold value above the chest before you click |
-| **Pick Best Chest** | Automatically clicks the highest-value chest |
-| **Click Continue** | Skips the prize reveal screen |
-| **Gold Board** | Lists all players and their gold amounts live |
+| **Set Gold** | Type any amount and hit Set to dispatch directly into React state. |
+| **Max Gold** | Sets gold to 99 999. |
+| **Show Gold Board** | Lists all players and their gold from React fiber. |
+| **Prize ESP** | Labels each chest with its prize value above the chest. |
+| **Pick Best Chest** | Clicks the chest with the highest known prize value. |
 
-### 💻 Cyber (Crypto / Cyber Attack)
+### 🔧 Tools (all modes)
 | Feature | Description |
 |---|---|
-| **Prize ESP** | Shows box prizes |
-| **Password Cracker** | Collects `hackPasswordOptions` messages per target, intersects the lists to narrow down the real password index |
-| **Pick Best Box** | Clicks the highest-value prize box |
+| **Toggle Dark Mode** | Inverts page colors. |
+| **Clear Highlights** | Removes green outlines. |
+| **Auto Respawn** | Watches for Respawn button (Battle Royale) and clicks it. |
+| **Fast Continue Loop** | Aggressive 300 ms continue polling. |
+| **Scan Question** | Logs current question text and detected answer buttons. |
+| **Last 3 WS Frames** | Shows recent WebSocket frame content for debugging. |
+| **Find Gold States** | Logs React fiber states that look like gold values. |
 
-### 📦 Data (all modes)
+### 📋 Data (all modes)
 | Feature | Description |
 |---|---|
-| **Cached answers** | Count of answers saved to localStorage |
-| **Pull Answers from API** | Tries to pre-fetch the full question set before the game starts |
-| **Clear Highlights** | Removes green outlines |
-| **Clear Cache** | Wipes the answer cache (two-click confirm) |
-| **Export** | Copies cache JSON to clipboard |
+| **Cache count** | Number of answers saved to localStorage. |
+| **Pull from API** | Pre-fetches the full question set from Blooket's API (needs set ID in URL). |
+| **Export Cache** | Copies cache JSON to clipboard. |
+| **Clear Cache** | Two-click confirm to wipe. |
+| **Recent entries** | Shows last 25 cached question → answer pairs. |
 
 ---
 
@@ -85,7 +89,7 @@ Answers **learn as you play** — answer each question at least once to teach th
 
 ### Running it
 
-Go to **blooket.com**, join a game, then tap your bookmark. The panel opens top-right. Tap again to close.
+Go to **blooket.com**, join or start a game, then tap your bookmark. The panel opens top-right. Drag by the purple header to move it. Tap the bookmark again to close.
 
 ---
 
@@ -104,17 +108,17 @@ Requires a network connection (loads the latest script from jsDelivr CDN).
 
 ## 📋 Option B — Self-contained bookmark (offline-capable)
 
-**43 KB. All code embedded. No external requests.**
+**~45 KB. All code embedded. No external requests.**
 Copy the full contents of [`bookmarklet.txt`](bookmarklet.txt).
 
 ---
 
 ## Tips
 
-- **Teaching new questions:** Auto Answer only answers questions it has seen before. Each new question you answer normally teaches the hub — after that it answers automatically.
-- **Gold ESP:** You must be in-game on `gold.blooket.com` for chest prizes to show. The server sends all prizes to all clients (this is the actual exploit).
-- **Password crack:** The correct password index appears in every `hackPasswordOptions` message for the same target. After 2–3 hacks the intersection narrows to 1 candidate.
-- **If the panel vanishes off-screen:** Run the bookmark twice (close then reopen) to reset position.
+- **Teaching new questions:** Auto Answer only answers questions it has seen before. Each new question you answer manually teaches the hub — after that it answers automatically.
+- **Gold ESP:** You must be in-game on `gold.blooket.com` for chest prizes to show. The server sends all prizes to all clients.
+- **If the panel vanishes off-screen:** Run the bookmark twice (close then reopen) to reset position to top-right.
+- **WS hook says No:** Click **Hook Game Room** after joining a game — the WebSocket was opened before the bookmark ran, so click Hook to reconnect.
 
 ---
 
@@ -122,7 +126,7 @@ Copy the full contents of [`bookmarklet.txt`](bookmarklet.txt).
 
 | File | Description |
 |---|---|
-| `blooket-hub.js` | Full annotated source |
-| `bookmarklet.txt` | Self-contained `javascript:` URL (~43 KB) |
+| `blooket-hub.js` | Full source |
+| `bookmarklet.txt` | Self-contained `javascript:` URL (~45 KB) |
 | `bookmarklet-loader.txt` | Short 185-char loader via jsDelivr |
 | `README.md` | This file |
